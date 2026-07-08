@@ -13,7 +13,8 @@ The source is always the single source of truth. Generated artifacts are never e
 ```
 annotated source  (.pkb / .sql)
     │
-    ├── [LOG:*] annotations ──► instrument.py ──► debug / otel / otel_debug builds
+    ├── [LOG:*] annotations ──► instrument.py ──► profile-specific builds
+    │                                              (debug, otel, otel_debug, custom…)
     │
     └── [BR:*]  annotations ──► br_extractor.py ──► business rule graph + LLM index
 ```
@@ -57,27 +58,85 @@ Breadcrumbs never contain prose. The code is the explanation; the crumb marks wh
 
 ---
 
+## Instrumentation profiles
+
+`instrument.py` reads profile definitions from `profiles.json`. Each profile specifies how `[LOG:*]` breadcrumbs are replaced with PL/SQL code — no hardcoded logic in Python, no LLM, no guessing.
+
+### Usage
+
+```bash
+python instrument.py <profile> <src_file> [--profiles path/to/profiles.json]
+```
+
+Output lands in `src/<profile>/`. Generated files are artifacts — never edit them directly.
+
+### Profile structure
+
+Each profile in `profiles.json` has four sections:
+
+| Field | Purpose |
+|---|---|
+| `trace_entry` | Code emitted at function entry. Array of objects with `line` (static template) and optional `per_param` (emitted once per parameter) |
+| `trace_exit` | Code emitted at function exit. Array of objects with `line` |
+| `log_vars` | Code emitted per debugged variable. Array of objects with `per_var` |
+| `span_decl` | Optional variable declaration added to the DECLARE block |
+
+### Template variables
+
+| Variable | Replaced by |
+|---|---|
+| `{fn}` | Function name |
+| `{p}` | Parameter name |
+| `{v}` | Variable name |
+| `{params}` | Concatenated parameters, formatted via `param_format` |
+
+### Available profiles
+
+| Profile | trace_entry | trace_exit | log_vars | span_decl |
+|---|---|---|---|---|
+| `debug` | `DBMS_OUTPUT.PUT_LINE('>>> fn' \|\| params)` | `DBMS_OUTPUT.PUT_LINE('<<< fn')` | `DBMS_OUTPUT.PUT_LINE('v=' \|\| v)` | — |
+| `otel` | `PLTelemetry.start_span` + `attr` per param | `PLTelemetry.end_span('OK')` | `PLTelemetry.attr` per var | `l_span_id VARCHAR2(64)` |
+| `otel_debug` | both otel + debug entry | both otel + debug exit | both otel + debug vars | `l_span_id VARCHAR2(64)` |
+| `custom_logger` | `my_logger.enter` + `my_logger.param` per param | `my_logger.exit` | `INSERT INTO debug_log` per var | `l_logger_ctx VARCHAR2(64)` |
+
+The three original profiles (`debug`, `otel`, `otel_debug`) produce byte-identical output to the previous hardcoded versions.
+
+### Adding a new profile
+
+Just add an entry to `profiles.json` — no Python changes needed. The `custom_logger` profile demonstrates this: it uses a hypothetical `my_logger` package and inserts into a `debug_log` table, all defined in JSON.
+
+```json
+"my_profile": {
+  "trace_entry": [
+    {"line": "my_logger.enter('{fn}');"},
+    {"per_param": "my_logger.param('{p}', {p});"}
+  ],
+  "trace_exit": [
+    {"line": "my_logger.exit('{fn}');"}
+  ],
+  "log_vars": [
+    {"per_var": "INSERT INTO debug_log(proc_name, var_name, var_value, logged_at) VALUES ('{fn}', '{v}', {v}, SYSTIMESTAMP);"}
+  ],
+  "span_decl": "  l_logger_ctx  VARCHAR2(64);"
+}
+```
+
+---
+
 ## Tools
 
 ### `instrument.py` — observability generator
 
-Reads `LOG` annotations and writes profile-specific instrumented copies.
+Reads `LOG` annotations and writes profile-specific instrumented copies using `profiles.json`.
 
 ```bash
-python instrument.py <profile> <src_file>
+python instrument.py <profile> <src_file> [--profiles path/to/profiles.json]
 
 python instrument.py debug      src/pkg_solar_energy.pkb
 python instrument.py otel       src/pkg_solar_energy.pkb
 python instrument.py otel_debug src/pkg_solar_energy.pkb
+python instrument.py custom_logger src/pkg_solar_energy.pkb
 ```
-
-| Profile | Output |
-|---|---|
-| `debug` | `DBMS_OUTPUT.PUT_LINE` per annotation |
-| `otel` | `PLTelemetry` spans and attributes |
-| `otel_debug` | both combined |
-
-Output lands in `src/<profile>/`. Generated files are artifacts — never edit them directly.
 
 ### `br_extractor.py` — business rule extractor
 
@@ -221,6 +280,7 @@ Extracted:
 ```
 plcrumbs/
   instrument.py              ← observability generator  (LOG family)
+  profiles.json              ← instrumentation profile definitions
   br_extractor.py            ← business rule extractor  (BR family)
   br_graph_render.py         ← graph visualization renderer (reads graph_data.json)
   br_graph.html              ← interactive graph viewer (generated, not edited by hand)
@@ -234,6 +294,7 @@ plcrumbs/
     debug/                   ← generated
     otel/                    ← generated
     otel_debug/              ← generated
+    custom_logger/           ← generated
 ```
 
 ---
@@ -250,8 +311,10 @@ plcrumbs/
 
 **The source is always deployable as-is.** Breadcrumbs are valid SQL comments. Remove the generator and the code still compiles and runs — just without instrumentation or graph extraction.
 
-**Generated files are artifacts, not source.** They live in the repo and are committable, but `instrument.py` is what you maintain. If an output needs to change, change the source or the generator.
+**Generated files are artifacts, not source.** They live in the repo and are committable, but `instrument.py` and `profiles.json` are what you maintain. If an output needs to change, change the source, the generator, or the profile.
 
 **Annotations are falsifiable.** A breadcrumb that lies about what the code does will be contradicted by the code itself. No prose, no paraphrasing — crumbs mark locations, code provides meaning.
 
 **Vocabulary is earned, not reserved.** New annotation types are added when a real case demands them, not speculatively. The current set (8 BR types + 2 LOG types) covers the solar packages in this repo — and has held up on much larger production packages — without needing extension.
+
+**Profiles are externalized.** Instrumentation logic lives in `profiles.json`, not in Python code. Add a new profile by adding a JSON entry — no code changes, no rebuilds.
