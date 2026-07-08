@@ -1,13 +1,40 @@
 #!/usr/bin/env python3
 """
 instrument.py  —  Annotation-driven PL/SQL instrumentation generator.
+
 Usage: python instrument.py <profile> <src_file>
-Profiles: debug | otel
+       python instrument.py <profile> <src_file> --profiles <path-to-profiles.json>
+
+Profiles are defined in profiles.json (next to this script by default).
+Each profile declares how [LOG:trace] and [LOG:debug] breadcrumbs are
+replaced with PL/SQL code — no code changes needed to add a new profile.
+
+Template variables:
+  {fn}      function name
+  {p}       parameter name (iterated via per_param / param_format)
+  {v}       variable name (iterated via per_var)
+  {params}  concatenated param string (expanded via param_format)
 """
-import re, sys
+import re, sys, json
 from pathlib import Path
 
-PROFILES = ('debug', 'otel', 'otel_debug')
+
+# ── profile loading ──────────────────────────────────────────────────────────
+
+def _default_profiles_path():
+    return Path(__file__).resolve().parent / 'profiles.json'
+
+
+def load_profiles(profiles_path=None):
+    """Load and validate the profiles JSON file."""
+    path = Path(profiles_path) if profiles_path else _default_profiles_path()
+    if not path.exists():
+        sys.exit(f'Profiles file not found: {path}')
+    data = json.loads(path.read_text(encoding='utf-8'))
+    profiles = data.get('profiles', {})
+    if not profiles:
+        sys.exit(f'No profiles defined in {path}')
+    return profiles
 
 
 # ── line helpers ─────────────────────────────────────────────────────────────
@@ -39,43 +66,64 @@ def _in_params(lines, start):
     return re.findall(r'(\w+)\s+IN\b', block, re.IGNORECASE)
 
 
-# ── code renderers ───────────────────────────────────────────────────────────
+# ── template expansion ──────────────────────────────────────────────────────
 
-def _emit(profile, event, **kw):
-    pad = _pad(kw.get('ref_line', '    '))
+def _expand_params(template, param_format, params):
+    """Expand {params} in a template using param_format for each param."""
+    if '{params}' not in template:
+        return template
+    if not params:
+        return template.replace('{params}', '')
+    expanded = ''.join(param_format.replace('{p}', p) for p in params)
+    return template.replace('{params}', expanded)
 
-    if event == 'trace_entry':
-        fn, params = kw['fn'], kw['params']
-        parts = [f"'{fn}'"] + [f"' {p}=' || {p}" for p in params]
-        dbg = [f"{pad}DBMS_OUTPUT.PUT_LINE('>>> ' || {' || '.join(parts)});"]
-        otel = [f"{pad}l_span_id := PLTelemetry.start_span('{fn}');"]
-        otel += [f"{pad}PLTelemetry.attr('{p}', {p});" for p in params]
-        if profile == 'debug':      return dbg
-        if profile == 'otel':       return otel
-        if profile == 'otel_debug': return otel + dbg
 
-    if event == 'trace_exit':
-        fn = kw['fn']
-        dbg  = [f"{pad}DBMS_OUTPUT.PUT_LINE('<<< {fn}');"]
-        otel = [f"{pad}PLTelemetry.end_span('OK');"]
-        if profile == 'debug':      return dbg
-        if profile == 'otel':       return otel
-        if profile == 'otel_debug': return otel + dbg
-
-    if event == 'log_vars':
-        vars_ = kw['vars']
-        dbg  = [f"{pad}DBMS_OUTPUT.PUT_LINE('{v}=' || {v});" for v in vars_]
-        otel = [f"{pad}PLTelemetry.attr('{v}', {v});" for v in vars_]
-        if profile == 'debug':      return dbg
-        if profile == 'otel':       return otel
-        if profile == 'otel_debug': return otel + dbg
-
-    if event == 'span_decl':
-        if profile in ('otel', 'otel_debug'):
-            return [f"{pad}  l_span_id  VARCHAR2(64);"]  # +2 to match declaration indent vs BEGIN
+def _emit_entry(profile, event, pad, fn=None, params=None):
+    """Expand trace_entry / trace_exit templates from the profile."""
+    entries = profile.get(event, [])
+    if not entries:
         return []
 
-    return []
+    out = []
+    for entry in entries:
+        if 'per_param' in entry:
+            if params:
+                for p in params:
+                    line = entry['per_param'].replace('{p}', p)
+                    out.append(f"{pad}{line}")
+        elif 'line' in entry:
+            template = entry['line']
+            if fn:
+                template = template.replace('{fn}', fn)
+            param_format = entry.get('param_format', '')
+            template = _expand_params(template, param_format, params or [])
+            out.append(f"{pad}{template}")
+    return out
+
+
+def _emit_vars(profile, pad, vars_, fn=None):
+    """Expand log_vars templates from the profile."""
+    entries = profile.get('log_vars', [])
+    if not entries:
+        return []
+
+    out = []
+    for entry in entries:
+        if 'per_var' in entry:
+            for v in vars_:
+                line = entry['per_var'].replace('{v}', v)
+                if fn:
+                    line = line.replace('{fn}', fn)
+                out.append(f"{pad}{line}")
+    return out
+
+
+def _emit_span_decl(profile, pad):
+    """Expand span_decl from the profile."""
+    decl = profile.get('span_decl')
+    if not decl:
+        return []
+    return [f"{pad}{decl}"]
 
 
 # ── main processor ───────────────────────────────────────────────────────────
@@ -104,13 +152,13 @@ def instrument(src_lines, profile):
         if current_func and re.match(r'\s*IS\s*$', line, re.IGNORECASE):
             in_decl_block = True
 
-        # ── inject span declaration just before function BEGIN (otel) ────
+        # ── inject span declaration just before function BEGIN ────────────
         if in_decl_block and re.match(r'\s*BEGIN\b', line, re.IGNORECASE):
             in_decl_block = False
-            for gen in _emit(profile, 'span_decl', ref_line=line):
+            for gen in _emit_span_decl(profile, _pad(line)):
                 out.append(gen + '\n')
 
-        # ── track last := variable (for multi-line CASE assignments) ─────
+        # ── track last := variable (for multi-line CASE assignments) ──────
         if ':=' in line:
             v = _assign_var(line)
             if v:
@@ -120,17 +168,21 @@ def instrument(src_lines, profile):
         if '-- [LOG:trace]' in line:
             trace_count += 1
             out.append(line)
-            event = 'trace_entry' if trace_count == 1 else 'trace_exit'
-            for gen in _emit(profile, event,
-                             fn=current_func, params=func_params, ref_line=line):
-                out.append(gen + '\n')
+            if trace_count == 1:
+                gen = _emit_entry(profile, 'trace_entry', _pad(line),
+                                  fn=current_func, params=func_params)
+            else:
+                gen = _emit_entry(profile, 'trace_exit', _pad(line),
+                                  fn=current_func)
+            for g in gen:
+                out.append(g + '\n')
 
         elif '-- [LOG:debug]' in line:
             out.append(line)
             vars_ = (_into_vars(line)
                      or ([_assign_var(line)] if _assign_var(line) else [])
                      or ([last_assign_var]   if last_assign_var   else []))
-            gen_lines = [g + '\n' for g in _emit(profile, 'log_vars', vars=vars_, ref_line=line)]
+            gen_lines = [g + '\n' for g in _emit_vars(profile, _pad(line), vars_, fn=current_func)]
             if ';' in line:
                 # single-line statement — emit immediately
                 out.extend(gen_lines)
@@ -155,21 +207,32 @@ def instrument(src_lines, profile):
 # ── entry point ──────────────────────────────────────────────────────────────
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit(f'Usage: instrument.py <{"|".join(PROFILES)}> <src_file>')
+    # Parse args: support optional --profiles <path>
+    args = [a for a in sys.argv[1:] if not a.startswith('--profiles')]
+    profiles_path = None
+    if '--profiles' in sys.argv:
+        idx = sys.argv.index('--profiles')
+        profiles_path = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else None
 
-    profile   = sys.argv[1].lower()
-    src_path  = Path(sys.argv[2])
+    if len(args) != 2:
+        sys.exit(f'Usage: instrument.py <profile> <src_file> [--profiles <path>]')
 
-    if profile not in PROFILES:
-        sys.exit(f"Unknown profile '{profile}'. Choose: {', '.join(PROFILES)}")
+    profile_name = args[0].lower()
+    src_path     = Path(args[1])
+
+    profiles = load_profiles(profiles_path)
+    if profile_name not in profiles:
+        available = ', '.join(sorted(profiles.keys()))
+        sys.exit(f"Unknown profile '{profile_name}'. Available: {available}")
+
     if not src_path.exists():
         sys.exit(f'File not found: {src_path}')
 
+    profile   = profiles[profile_name]
     src_lines = src_path.read_text(encoding='utf-8').splitlines(keepends=True)
     out_lines = instrument(src_lines, profile)
 
-    out_dir  = src_path.parent / profile
+    out_dir  = src_path.parent / profile_name
     out_dir.mkdir(exist_ok=True)
     out_path = out_dir / src_path.name
     out_path.write_text(''.join(out_lines), encoding='utf-8')
